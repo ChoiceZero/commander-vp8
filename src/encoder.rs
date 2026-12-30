@@ -18,14 +18,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// How coarse, from 0 to 127. New things get at best GOOD. What stands still gets better in these steps, so that a whole
 /// picture gets a little better rather than a part of it perfect.
-const GOOD: usize = 12;
+const GOOD: usize = 24;
 const FINER: [usize; 4] = [52, 28, 14, 4];
 const COARSEST: usize = 127;
 /// The most that one picture may take, in seconds of the network.
 const BURST: f64 = 0.06;
-/// Waking other threads takes about as long as this many macroblocks: to look at, and to code. Below it, one does it all.
-const FEW: usize = 10_000;
-const FEW_TO_CODE: usize = 500;
+/// Another thread for each of these many macroblocks to look at, or to code, and bits to pack. More threads would be done a
+/// little sooner, but take up to twice the processor time: they wake up, wait for each other and share what they read.
+const LOOK_AT: usize = 10_000;
+const CODE: usize = 7_000;
+const PACK: f64 = 500_000.0;
 const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
 const BANDS: [usize; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0];
 
@@ -141,7 +143,7 @@ fn filled<const N: usize>(values: &Blocks<N>) -> [u16; N] {
     bits
 }
 
-/// A row's part of the stream before it is packed: which probability, or a fixed one (highest bit), and the bit (lowest).
+/// A row's part of the stream before it is packed: which probability, or 1056 and a fixed one, and the bit (lowest).
 struct Tokens<'a> {
     out: &'a mut Vec<u16>,
     counts: &'a mut Counts,
@@ -156,7 +158,7 @@ impl Tokens<'_> {
 
     #[inline(always)]
     fn fixed(&mut self, prob: u8, bit: bool) {
-        self.out.push(0x8000 | (prob as u16) << 1 | bit as u16);
+        self.out.push((1056 + prob as u16) << 1 | bit as u16);
     }
 
     /// One block of 16 values (section 13): the one at `n`, with what `filled` says about it. Returns whether there was
@@ -313,7 +315,7 @@ fast!(look_row, look_row_fast, look_row_plain, (job: &Job, moves: &[Move], row: 
 fast!(code_row, code_row_fast, code_row_plain, (job: &Job, thread: usize, row: usize));
 fast!(mark_row, mark_row_fast, mark_row_plain, (job: &Job, row: usize));
 fast!(smooth_row, smooth_row_fast, smooth_row_plain, (job: &Job, limits: Limits, row: usize));
-fast!(pack, pack_fast, pack_plain, (writer: &mut Writer, tokens: &[u16], probs: &[u8; 1056]));
+fast!(pack, pack_fast, pack_plain, (writer: &mut Writer, tokens: &[u16], probs: &[u8; 1056 + 256]));
 
 /// Converts a row, and says what changed since the last picture (which is in `job.last` here).
 #[inline(always)]
@@ -359,7 +361,7 @@ unsafe fn look_row_plain(job: &Job, moves: &[Move], row: usize) {
         tries[1] = block.to; // it may go on as before
         tries[2..2 + moves.len()].copy_from_slice(moves);
         let (to, away) = unsafe {
-            search(job.source.y, job.last.y, size, (col * 16, row * 16), &tries[..2 + moves.len()], step * 2)
+            search(job.source.y, job.last.y, size, (col * 16, row * 16), &tries[..2 + moves.len()], 2, step * 2)
         };
         let mut new = u32::MAX;
         if away > 16 * step {
@@ -750,11 +752,9 @@ fn way_like(block: &Block, n: usize) -> u8 {
 }
 
 #[inline(always)]
-unsafe fn pack_plain(writer: &mut Writer, tokens: &[u16], probs: &[u8; 1056]) {
+unsafe fn pack_plain(writer: &mut Writer, tokens: &[u16], probs: &[u8; 1056 + 256]) {
     for &token in tokens {
-        let at = (token >> 1) as usize;
-        let prob = if token & 0x8000 != 0 { at as u8 } else { probs[at] };
-        writer.put(token & 1 != 0, prob);
+        writer.put(token & 1 != 0, probs[(token >> 1) as usize]);
     }
 }
 
@@ -839,7 +839,7 @@ impl Encoder {
                             marks: Shared::new(marks), old_marks: Shared::new(old_marks),
                             tokens: Shared::new(&mut self.tokens), counts: Shared::new(&mut counts), done: &done,
                             next: AtomicUsize::new(0), failed: AtomicBool::new(false), q: self.last_q.max(GOOD), finer: 0, steps: [Steps::new(0); 2] };
-        let each_row = |job: &Job, threads: bool, work: &(dyn Fn(usize, usize) + Sync)| {
+        let each_row = |job: &Job, threads: usize, work: &(dyn Fn(usize, usize) + Sync)| {
             job.next.store(0, Ordering::Relaxed);
             let run = |thread: usize| loop {
                 let row = job.next.fetch_add(1, Ordering::Relaxed);
@@ -857,11 +857,11 @@ impl Encoder {
                 let _watch = Watch(&job.failed);
                 work(thread, row);
             };
-            if threads { self.pool.run(&run) } else { run(0) }
+            self.pool.run(threads, &run);
         };
         let size = (self.width, self.height);
         // Safety, for all of these: each row is only given to one thread
-        each_row(&job, all > FEW, &|_, row| unsafe { take_row(&job, &from, size, row) });
+        each_row(&job, 1 + all / LOOK_AT, &|_, row| unsafe { take_row(&job, &from, size, row) });
 
         let mut changed = 0;
         for block in unsafe { job.all() } {
@@ -878,22 +878,24 @@ impl Encoder {
             }
         }
         if changed > 0 {
-            each_row(&job, all > FEW, &|_, row| unsafe { mark_row(&job, row) });
+            each_row(&job, 1 + all / LOOK_AT, &|_, row| unsafe { mark_row(&job, row) });
         } else {
             self.marks.swap(0, 1); // they are the same, and the older ones may be anything
         }
         let mut moves = Vec::new();
         let mut new = 0.0; // how much of the difference is in new things
         let mut difference = 0.0;
+        let mut intra = 0;
         if !key && changed > 0 {
             if changed > 6 {
                 moves = self.finder.moves(&self.marks[0], &self.marks[1], cols * 16, |x, y| unsafe { job.all() }[y * cols + x].changed);
             }
             job.last = last;
-            each_row(&job, changed > FEW_TO_CODE * 4, &|_, row| unsafe { look_row(&job, &moves, row) });
+            each_row(&job, 1 + changed / CODE, &|_, row| unsafe { look_row(&job, &moves, row) });
             reachable(unsafe { job.all() }, cols, rows);
             for block in unsafe { job.all() }.iter().filter(|block| block.changed) {
                 difference += block.distance as f64;
+                intra += block.intra as usize;
                 new += if block.intra { block.distance as f64 } else { 0.0 };
             }
         } else if key {
@@ -957,7 +959,7 @@ impl Encoder {
             for i in 0..self.pool.size() {
                 *unsafe { job.counts.at(i) } = [[0; 2]; 1056];
             }
-            each_row(&job, changed + refined > FEW_TO_CODE, &|thread, row| unsafe { code_row(&job, thread, row) });
+            each_row(&job, if key { usize::MAX } else { 1 + (changed + refined + intra * 3) / CODE }, &|thread, row| unsafe { code_row(&job, thread, row) });
             let mut sum = [[0u32; 2]; 1056];
             for i in 0..self.pool.size() {
                 for (sum, count) in sum.iter_mut().zip(unsafe { job.counts.at(i) }) {
@@ -990,7 +992,7 @@ impl Encoder {
         let level = if changed > 0 { smoothing(q) } else { 0 };
         if level > 0 {
             done.iter().for_each(|row| row.0.store(0, Ordering::Relaxed));
-            each_row(&job, changed > FEW_TO_CODE * 4, &|_, row| unsafe { smooth_row(&job, Limits::new(level, key), row) });
+            each_row(&job, 1 + changed / CODE, &|_, row| unsafe { smooth_row(&job, Limits::new(level, key), row) });
         }
         let blocks = unsafe { job.all() };
         for i in 0..all {
@@ -1024,7 +1026,7 @@ impl Encoder {
 
         // The stream: one part with the decisions, and up to eight with the pixels.
         let parts = if size < 20_000.0 { 0 } else if size < 80_000.0 { 1 } else if size < 250_000.0 { 2 } else { 3 }.min(rows.ilog2() as usize);
-        let flat: [u8; 1056] = std::array::from_fn(|i| probs[i / 264][i / 33 % 8][i / 11 % 3][i % 11]);
+        let flat: [u8; 1056 + 256] = std::array::from_fn(|i| if i < 1056 { probs[i / 264][i / 33 % 8][i / 11 % 3][i % 11] } else { (i - 1056) as u8 });
         let packed = Shared::new(&mut self.parts);
         let next = AtomicUsize::new(0);
         let tokens = &self.tokens;
@@ -1043,7 +1045,7 @@ impl Encoder {
             }
             *to = writer.finish();
         };
-        if parts > 0 { self.pool.run(&work) } else { work(0) }
+        self.pool.run(1 + (size / PACK) as usize, &work);
         let first = self.decisions(key, q, (refined > 0).then_some(job.finer), level, parts as u32, &probs);
         self.probs = probs;
 
@@ -1251,6 +1253,10 @@ fn distance_to(w: &mut Writer, value: i32, probs: &[u8; 19]) {
 
 fn around(blocks: &[Block], cols: usize, rows: usize, i: usize) -> Around {
     let (col, row) = (i % cols, i / cols);
+    let still = |i: usize| blocks[i].to == (0, 0) && !blocks[i].intra;
+    if row > 0 && col > 0 && still(i - cols) && still(i - 1) && still(i - cols - 1) { // the usual case, so quickly
+        return Around { nearest: (0, 0), near: (0, 0), best: (0, 0), probs: [MODE_CONTEXTS[5][0], MODE_CONTEXTS[0][1], MODE_CONTEXTS[0][2], MODE_CONTEXTS[0][3]] };
+    }
     let mut moves = [(0, 0); 4];
     let mut counts = [0usize; 4];
     let mut last = 0;

@@ -92,13 +92,14 @@ impl Finder {
     }
 }
 
-/// Where the 16x16 pixels at `x`, `y` most likely were, and how different it was there.
+/// Where the 16x16 pixels at `x`, `y` most likely were, and how different it was there. The first `guesses` of `tries` are
+/// what others did, and the rest what `moves` found.
 ///
 /// # Safety
 /// The macroblock must be inside both pictures.
 #[inline(always)]
 pub unsafe fn search(now: Pixels, before: Pixels, (width, height): (usize, usize), (x, y): (usize, usize), tries: &[Move],
-                     price: u32) -> (Move, u32) {
+                     guesses: usize, price: u32) -> (Move, u32) {
     let block = unsafe { now.to(x, y) };
     let measure = |to: Move, limit: u32| {
         let (left, top) = (x as i32 + to.0 as i32, y as i32 + to.1 as i32);
@@ -120,7 +121,9 @@ pub unsafe fn search(now: Pixels, before: Pixels, (width, height): (usize, usize
             worth = is + price;
         }
     }
-    if best.1 < 512 {
+    // Something that moved as a whole is only this different because the picture before was coarse.
+    let found = best.0 != (0, 0) && tries[guesses..].contains(&best.0);
+    if best.1 < if found { 512 + 16 * price } else { 512 } {
         return best;
     }
     // Close already: then only look nearby.

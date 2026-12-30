@@ -6,6 +6,7 @@ An experimental VP8 encoder for sharing desktops, written in Rust from [RFC 6386
 - What scrolled or was dragged is found by how it looks, not by trying out distances.
 - A sudden change goes out coarse at once and gets sharp with the next pictures.
 - It never holds pictures back: one goes in, one comes out.
+- It uses one thread for most pictures of a desktop. `threads` is the most it may use, when a lot changes at once.
 
 ## Build and test
 
@@ -36,11 +37,11 @@ ptrdiff_t vp8_encode(void *encoder, const uint8_t *y, size_t y_size, size_t y_st
 
 ## How it compares
 
-Averages of five clips (scrolling, dragging a window, typing, switching windows, film) at 1920 × 1080, one picture at a time, on a processor with 6 cores and an Intel UHD 630. Time and processor time are per picture at a limit of 20 Mbit/s. Quality is the PSNR of the brightness.
+Averages of five clips (scrolling, dragging a window, typing, switching windows, film) at 1920 × 1080, one picture at a time, on a processor with 6 cores, an Intel UHD 630 and an NVIDIA GTX 1050. Time and processor time are per picture at a limit of 20 Mbit/s. Quality is the PSNR of the brightness.
 
 | Encoder | Time | Processor time | Quality, 20 Mbit/s | Quality, 4 Mbit/s |
 |---|---|---|---|---|
-| **This one (VP8)** | 5.1 ms | 11.3 ms | 41.9 dB | 30.7 dB |
+| **This one (VP8)** | 7.3 ms | 10.2 ms | 42.0 dB | 30.8 dB |
 | libvpx (VP8) | 8.1 ms | 19.2 ms | 37.2 dB | 29.5 dB, but took 8.1 Mbit/s |
 | libvpx (VP9) | 11.4 ms | 33.1 ms | 41.9 dB | 31.9 dB |
 | libaom (AV1) | 13.8 ms | 47.1 ms | 39.4 dB | 32.1 dB |
@@ -48,8 +49,10 @@ Averages of five clips (scrolling, dragging a window, typing, switching windows,
 | x264 | 8.7 ms | 23.5 ms | 43.3 dB | 29.9 dB |
 | x265 | 19.4 ms | 64.2 ms | 40.2 dB | 29.4 dB |
 | Intel chip (VP8) | 22.8 ms | 10.8 ms | 42.8 dB | 35.0 dB |
+| NVENC (H.264) | 5.5 ms | 5.7 ms | 42.0 dB | 30.3 dB |
+| NVENC (H.265) | 6.7 ms | 7.0 ms | 42.8 dB | 33.0 dB |
 
-Each encoder ran with one setup for live video, so other settings may change the order. The times of the chip include copying the picture to it.
+Each encoder ran with one setup for live video, so other settings may change the order. The times of the chips include copying the picture to them.
 
 ## Limits
 

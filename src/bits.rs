@@ -23,12 +23,10 @@ impl Writer {
     #[inline(always)]
     pub fn put(&mut self, bit: bool, prob: u8) {
         let split = 1 + (((self.range - 1) * prob as u32) >> 8);
-        if bit {
-            self.low += split as u64;
-            self.range -= split;
-        } else {
-            self.range = split;
-        }
+        // without a branch: nobody can guess these bits, the processor neither
+        let yes = (bit as u32).wrapping_neg();
+        self.low += (split & yes) as u64;
+        self.range = split ^ ((split ^ (self.range - split)) & yes);
         let shift = self.range.leading_zeros() - 24;
         self.range <<= shift;
         self.low <<= shift;

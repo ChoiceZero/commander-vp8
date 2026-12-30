@@ -9,6 +9,8 @@ type Work = &'static (dyn Fn(usize) + Sync);
 struct State {
     work: Option<Work>,
     round: u64,
+    /// How many threads may still join.
+    seats: usize,
     busy: usize,
     failed: bool,
     over: bool,
@@ -23,7 +25,7 @@ impl Pool {
     pub fn new(size: usize) -> Self {
         let shared = Arc::new((Mutex::new(State::default()), Condvar::new(), Condvar::new()));
         let threads = (1..size)
-            .filter_map(|number| {
+            .map_while(|number| {
                 let shared = shared.clone();
                 let run = move || {
                     let (state, start, done) = &*shared;
@@ -37,7 +39,8 @@ impl Pool {
                             return;
                         }
                         round = now.round;
-                        let Some(work) = now.work else { continue };
+                        let Some(work) = now.work.filter(|_| now.seats > 0) else { continue };
+                        now.seats -= 1;
                         now.busy += 1;
                         drop(now);
                         let failed = catch_unwind(AssertUnwindSafe(|| work(number))).is_err();
@@ -48,7 +51,7 @@ impl Pool {
                         done.notify_one();
                     }
                 };
-                // with fewer threads it takes longer, but works
+                // Fewer threads take longer, but work. After one fails there are no more, so that the numbers have no gap.
                 std::thread::Builder::new().name("vp8".into()).spawn(run).ok()
             })
             .collect();
@@ -59,9 +62,12 @@ impl Pool {
         self.threads.len() + 1
     }
 
-    /// Runs this on every thread that gets here in time, and on this one. The work has to share itself out: when it
+    /// Runs this here, and on up to `threads - 1` others that get here in time. The work has to share itself out: when it
     /// returns here, there must be none left.
-    pub fn run(&self, work: &(dyn Fn(usize) + Sync)) {
+    pub fn run(&self, threads: usize, work: &(dyn Fn(usize) + Sync)) {
+        if threads.min(self.size()) < 2 {
+            return work(0);
+        }
         let (state, start, done) = &*self.shared;
         // Safety: nobody has it any more when this function ends, not even with a panic
         let kept: Work = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), Work>(work) };
@@ -69,8 +75,9 @@ impl Pool {
             let mut now = state.lock().unwrap();
             now.work = Some(kept);
             now.round += 1;
+            now.seats = threads - 1;
         }
-        start.notify_all();
+        (1..threads.min(self.size())).for_each(|_| start.notify_one());
         let mine = catch_unwind(AssertUnwindSafe(|| work(0)));
         let mut now = state.lock().unwrap();
         now.work = None;

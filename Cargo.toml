@@ -1,0 +1,18 @@
+[package]
+name = "commander-vp8"
+version = "0.0.1"
+description = "An experimental VP8 encoder for sharing desktops, without dependencies"
+repository = "https://github.com/ChoiceZero/commander-vp8"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "commander_vp8"
+crate-type = ["cdylib"]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1

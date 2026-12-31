@@ -244,6 +244,8 @@ struct Job<'a> {
     q: usize,
     finer: usize,
     steps: [Steps; 2],
+    /// Says as little as possible about each macroblock, see `encode`.
+    plain: bool,
 }
 
 impl Job<'_> {
@@ -631,9 +633,12 @@ unsafe fn new_block(job: &Job, block: &mut Block, col: usize, row: usize) -> Lev
             if is < best.0 {
                 best = (is, mode, guess);
             }
+            if job.plain {
+                break;
+            }
         }
         block.mode = best.1;
-        let y = if best.0 > (12 * step).max(512) {
+        let y = if best.0 > (12 * step).max(512) && !job.plain {
             block.mode = BLOCKWISE;
             blockwise(job, block, col, row, &mut levels)
         } else {
@@ -650,11 +655,14 @@ unsafe fn new_block(job: &Job, block: &mut Block, col: usize, row: usize) -> Lev
             if is < best.0 {
                 best = (is, mode, u, v);
             }
+            if job.plain {
+                break;
+            }
         }
         block.colour = best.1;
         let (u, v) = (Pixels { at: best.2.as_mut_ptr().cast(), stride: 8 }, Pixels { at: best.3.as_mut_ptr().cast(), stride: 8 });
         let uv = colours(now, Planes { y: now.y, u, v }, steps, 48, &mut levels, out);
-        block.skip = !(y || uv);
+        block.skip = !(y || uv || job.plain);
     }
     levels
 }
@@ -817,6 +825,14 @@ impl Encoder {
     /// go back. Returns whether it is a whole one.
     pub fn encode(&mut self, from: Source, whole: bool, bits_per_second: f64, time: f64) -> bool {
         assert!(from.fits(self.width, self.height), "the picture is smaller than it says");
+        // The format has 19 bits for how long the first part is, and 24 for the others. With 8K and more, that may not be enough.
+        self.attempt(from, whole, false, bits_per_second, time)
+            .or_else(|| self.attempt(from, true, true, bits_per_second, time))
+            .expect("more than the format can hold")
+    }
+
+    /// None if a part got too long. `plain` makes a coarse whole picture whose first part fits at any size.
+    fn attempt(&mut self, from: Source, whole: bool, plain: bool, bits_per_second: f64, time: f64) -> Option<bool> {
         let speed = bits_per_second.max(10_000.0);
         let key = whole || !self.started;
         let since = (time - self.time).max(0.0);
@@ -838,7 +854,7 @@ impl Encoder {
         let mut job = Job { cols, rows, key, source, last: before, out, blocks: Shared::new(&mut self.blocks), above: Shared::new(&mut above),
                             marks: Shared::new(marks), old_marks: Shared::new(old_marks),
                             tokens: Shared::new(&mut self.tokens), counts: Shared::new(&mut counts), done: &done,
-                            next: AtomicUsize::new(0), failed: AtomicBool::new(false), q: self.last_q.max(GOOD), finer: 0, steps: [Steps::new(0); 2] };
+                            next: AtomicUsize::new(0), failed: AtomicBool::new(false), q: self.last_q.max(GOOD), finer: 0, steps: [Steps::new(0); 2], plain };
         let each_row = |job: &Job, threads: usize, work: &(dyn Fn(usize, usize) + Sync)| {
             job.next.store(0, Ordering::Relaxed);
             let run = |thread: usize| loop {
@@ -913,6 +929,9 @@ impl Encoder {
         let shape = move |q: usize| (AC_STEP[q] as f64 / 30.0).powf(-curve);
         let expected = |rate: f64, q: usize| if changed > 0 { rate * difference * shape(q) + 400.0 } else { 0.0 };
         let mut q = (GOOD..COARSEST).find(|&q| expected(self.rate[kind], q) <= allowed * if key { 1.0 } else { 0.85 }).unwrap_or(COARSEST);
+        if plain {
+            q = COARSEST;
+        }
 
         // What is left goes to macroblocks that stand still and are not fine yet, going round. Something may change at
         // any moment, so this keeps some of what is allowed.
@@ -949,6 +968,7 @@ impl Encoder {
         let mut size;
         let mut tries = 0;
         let mut before = None;
+        let mut dropped = None;
         loop {
             job.q = q;
             job.steps = [Steps::new(q), Steps::new(job.finer)];
@@ -970,6 +990,9 @@ impl Encoder {
             (probs, size) = choose(if key { &COEFF_DEFAULT } else { &self.probs }, &sum, unsafe {
                 std::slice::from_raw_parts(job.tokens.0, rows)
             });
+            if let Some((larger, count)) = dropped.take() {
+                self.refining[step] = f64::clamp((larger - size) / count as f64, 20.0, 8000.0);
+            }
             tries += 1;
             if let Some((larger, finer)) = before {
                 let curve = f64::ln(larger / size) / f64::ln(AC_STEP[q] as f64 / AC_STEP[finer] as f64);
@@ -983,13 +1006,19 @@ impl Encoder {
                 block.stale |= block.differs;
                 block.refine = false;
             }
-            refined = 0;
+            if refined > 0 {
+                // Leaving this out may be enough. It also says what it takes, or the next pictures would fail like this one.
+                dropped = Some((size, refined));
+                refined = 0;
+                tries = 0;
+                continue;
+            }
             let coarser = (AC_STEP[q] as f64 * (size / (allowed * 0.85)).powf(1.0 / self.curve[kind])).min(284.0);
             before = Some((size, q));
             q = (q + 1..COARSEST).find(|&q| AC_STEP[q] as f64 >= coarser).unwrap_or(COARSEST);
         }
 
-        let level = if changed > 0 { smoothing(q) } else { 0 };
+        let level = if changed > 0 && !plain { smoothing(q) } else { 0 };
         if level > 0 {
             done.iter().for_each(|row| row.0.store(0, Ordering::Relaxed));
             each_row(&job, 1 + changed / CODE, &|_, row| unsafe { smooth_row(&job, Limits::new(level, key), row) });
@@ -1047,6 +1076,9 @@ impl Encoder {
         };
         self.pool.run(1 + (size / PACK) as usize, &work);
         let first = self.decisions(key, q, (refined > 0).then_some(job.finer), level, parts as u32, &probs);
+        if first.len() >= 1 << 19 || self.parts[..(1 << parts) - 1].iter().any(|part| part.len() >= 1 << 24) {
+            return None;
+        }
         self.probs = probs;
 
         self.out.clear();
@@ -1071,7 +1103,7 @@ impl Encoder {
         self.busy += ((new_bits / speed / since.max(0.002)).min(1.0) - self.busy) * 0.25;
         self.last_q = q;
         self.started = true;
-        key
+        Some(key)
     }
 
     /// The first part (section 19.2): the header, and what was decided for each macroblock.
@@ -1152,10 +1184,10 @@ impl Encoder {
                 }
             }
             let better = |old: &[u8], counts: &[[u32; 2]]| {
-                let price = |probs: &dyn Fn(usize) -> u8| -> u32 {
-                    counts.iter().enumerate().map(|(i, n)| n[0] * cost(false, probs(i)) + n[1] * cost(true, probs(i))).sum()
+                let price = |probs: &dyn Fn(usize) -> u8| -> u64 {
+                    counts.iter().enumerate().map(|(i, n)| n[0] as u64 * cost(false, probs(i)) as u64 + n[1] as u64 * cost(true, probs(i)) as u64).sum()
                 };
-                price(&|i| fair(counts[i])) + 8 * 256 * counts.len() as u32 <= price(&|i| old[i])
+                price(&|i| fair(counts[i])) + 8 * 256 * counts.len() as u64 <= price(&|i| old[i])
             };
             for (old, counts) in [(&mut self.ymode[..], &modes[..]), (&mut self.uvmode[..], &colours[..])] {
                 let update = better(old, counts);
@@ -1350,4 +1382,23 @@ fn choose(old: &Probabilities, counts: &Counts, tokens: &[Vec<u16>]) -> (Box<Pro
     }
     let fixed = tokens.iter().map(|row| row.len() as u64).sum::<u64>() - all;
     (probs, bits as f64 / 256.0 + fixed as f64 * 0.9)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noise_that_stands_still_gets_sharp() {
+        let (width, height) = (320, 192);
+        let mut seed = 1u32;
+        let y: Vec<u8> = std::iter::repeat_with(|| { seed = seed.wrapping_mul(1664525).wrapping_add(1013904223); (seed >> 24) as u8 }).take(width * height).collect();
+        let uv = vec![128; width * height / 2];
+        let mut encoder = Encoder::new(width, height, 1);
+        for i in 0..400 {
+            encoder.encode(Source::Nv12 { y: &y, y_stride: width, uv: &uv, uv_stride: width }, false, 5e5, i as f64 / 30.0);
+        }
+        let away: u64 = y.iter().zip(encoder.picture()).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+        assert!(away < 4 * y.len() as u64, "{}", away / y.len() as u64);
+    }
 }

@@ -34,10 +34,13 @@ pub unsafe extern "C" fn vp8_free(encoder: *mut Encoder) {
 ///
 /// # Safety
 /// `encoder` must come from `vp8_new` and be used by one thread at a time. There must be `y_size` bytes at `y`, and
-/// `uv_size` at `uv`.
+/// `uv_size` at `uv`. If `encoder` or `y` is null, this returns -1.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp8_encode(encoder: *mut Encoder, y: *const u8, y_size: usize, y_stride: usize, uv: *const u8, uv_size: usize,
                                     uv_stride: usize, kbps: u32, seconds: f64, whole: *mut i32, out: *mut *const u8) -> isize {
+    if encoder.is_null() || y.is_null() {
+        return -1;
+    }
     let run = || unsafe {
         let y = from_raw_parts(y, y_size);
         let from = if uv.is_null() {

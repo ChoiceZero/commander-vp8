@@ -113,20 +113,20 @@ mod wide {
     use std::mem::transmute;
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "ssse3")]
     fn places() -> __m128i {
         _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)
     }
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "ssse3")]
     fn turn([a, b, c, d]: [__m128i; 4]) -> [__m128i; 4] {
         let (low, high) = ([_mm_unpacklo_epi32(a, b), _mm_unpacklo_epi32(c, d)], [_mm_unpackhi_epi32(a, b), _mm_unpackhi_epi32(c, d)]);
         [_mm_unpacklo_epi64(low[0], low[1]), _mm_unpackhi_epi64(low[0], low[1]), _mm_unpacklo_epi64(high[0], high[1]), _mm_unpackhi_epi64(high[0], high[1])]
     }
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "ssse3")]
     pub fn deal(rows: [[u8; 16]; 4]) -> [[u8; 16]; 4] {
         // Safety: any bytes are fine for both
         let [a, b, c, d]: [__m128i; 4] = unsafe { transmute(rows) };
@@ -135,7 +135,7 @@ mod wide {
     }
 
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "ssse3")]
     pub fn collect(sorted: [[u8; 16]; 4]) -> [[u8; 16]; 4] {
         // Safety: as above
         let [a, b, c, d] = turn(unsafe { transmute::<[[u8; 16]; 4], [__m128i; 4]>(sorted) });
